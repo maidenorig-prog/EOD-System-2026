@@ -1052,25 +1052,42 @@ function appMain(){
     if(!EMAIL_ALERT_KEYS.length) return;
     var lines = buildFlagLines(entry);
     if(!lines.length) return;
-    /* re-saving an unchanged count shouldn't re-send the same alert */
+    var sig = lines.join("\n");
     var prevLines = prevEntry ? buildFlagLines(prevEntry) : [];
-    if(prevLines.length && prevLines.join("\n") === lines.join("\n")) return;
-    var updated = prevLines.length > 0;
+    /* skip only when this exact flagged state was already emailed successfully.
+       (older records have no alertSig, so fall back to comparing with the previous save) */
+    var sentSig = prevEntry ? prevEntry.alertSig : null;
+    if(sentSig === sig) return;
+    if(!sentSig && prevLines.length && prevLines.join("\n") === sig) return;
+    var updated = prevLines.length > 0 || !!sentSig;
     var subject = "EOD flag" + (updated ? " (updated)" : "") + " — " + entry.location + " — " + formatDateLong(entry.date);
-    var message = entry.location + " · " + formatDateLong(entry.date) + "\nClosed by: " + (entry.closer||"unknown") + "\n\n" +
+    var message = entry.location + " · " + formatDateLong(entry.date) + "\nClosed by: " + (entry.closer||"unknown") + "\n" +
+      "Flagged items in this count: " + lines.length + "\n\n" +
       lines.join("\n\n") + "\n\nOpen the dashboard to mark items Completed:\n" + location.href.split("#")[0].split("?")[0];
-    var failed = 0, pending = EMAIL_ALERT_KEYS.length;
-    EMAIL_ALERT_KEYS.forEach(function(key){
-      fetch(EMAIL_ENDPOINT, {
-        method: "POST",
+    function post(key, attempt){
+      /* keepalive lets the request finish even if the closer closes the tab right after saving */
+      return fetch(EMAIL_ENDPOINT, {
+        method: "POST", keepalive: true,
         headers: {"Content-Type":"application/json", "Accept":"application/json"},
         body: JSON.stringify({access_key:key, subject:subject, from_name:"Blo EOD System", message:message})
-      }).then(function(r){ return r.json(); }).then(function(j){ if(!j || !j.success) failed++; })
-        .catch(function(){ failed++; })
-        .then(function(){
-          pending--;
-          if(pending===0 && failed) showToast("Saved — but the flag email couldn’t be sent to " + failed + " recipient" + (failed>1?"s":"") + ".");
-        });
+      }).then(function(r){ return r.json(); }).then(function(j){
+        if(!j || !j.success) throw new Error("rejected");
+        return true;
+      }).catch(function(){
+        if(attempt < 2) return new Promise(function(res){ setTimeout(res, 1500); }).then(function(){ return post(key, attempt+1); });
+        return false;
+      });
+    }
+    Promise.all(EMAIL_ALERT_KEYS.map(function(k){ return post(k, 1); })).then(function(results){
+      var failed = results.filter(function(ok){ return !ok; }).length;
+      if(!failed){
+        /* remember exactly what was emailed so a later save only re-sends if something changed */
+        var cur = getEntry(entry.date, entry.location);
+        if(cur) cur.alertSig = sig;
+        ENTRIES_COL.doc(entryDocId(entry.location, entry.date)).set({alertSig:sig, alertAt:new Date().toISOString()}, {merge:true}).catch(function(){});
+      } else {
+        showToast("Saved — but the flag email didn’t go to " + failed + " recipient" + (failed>1?"s":"") + ". Tap Save again to retry.");
+      }
     });
   }
 
@@ -1181,6 +1198,7 @@ function appMain(){
       dashboardCsvUrl: (ui.count.registerClose && ui.count.registerClose.csvText) ? ui.count.registerClose.csvText : null,
       dashboardCsvName: (ui.count.registerClose && ui.count.registerClose.csvName) ? ui.count.registerClose.csvName : "",
       completions: keptCompletions,
+      alertSig: (prevEntry && prevEntry.alertSig) ? prevEntry.alertSig : null,
       submittedAt: new Date().toISOString()
     };
     saveEntry(entry, "Saved tonight’s restock list for " + loc + ".");
