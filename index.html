@@ -1052,9 +1052,11 @@ function appMain(){
        maidenorig@win-cap.net -> key 2
      Leave the list empty to turn alerts off. Keys are public by design (restrict them
      to this site's domain in the Web3Forms dashboard). */
-  var EMAIL_ALERT_KEYS = [
-    "d6cc7a34-18ea-44dc-b8b7-452cd532cd24",  /* maidenorig@win-cap.net */
-    "152a9840-fafd-4d73-8bdb-5f934fef1726"   /* stephanie@win-cap.net */
+  var EMAIL_ALERTS = [
+    {key:"d6cc7a34-18ea-44dc-b8b7-452cd532cd24", loc:null},         /* maidenorig@win-cap.net: every location */
+    {key:"152a9840-fafd-4d73-8bdb-5f934fef1726", loc:null},         /* stephanie@win-cap.net: every location */
+    {key:"c3255807-081c-4430-b271-72c7d8b4e236", loc:"Kingwood"},   /* blokingwood@bloblowdrybar.com: Kingwood only */
+    {key:"0a4ceb17-8b3b-4e3e-bede-565f51329b71", loc:"Woodsons"}    /* blowoodsonsreserve@bloblowdrybar.com: Woodsons only */
   ];
   var EMAIL_ENDPOINT = "https://api.web3forms.com/submit";
 
@@ -1088,7 +1090,9 @@ function appMain(){
     return lines;
   }
   function sendFlagEmail(entry, prevEntry){
-    if(!EMAIL_ALERT_KEYS.length) return;
+    /* each address gets every location (loc:null) or only its own location's counts */
+    var KEYS = EMAIL_ALERTS.filter(function(a){ return !a.loc || a.loc === entry.location; }).map(function(a){ return a.key; });
+    if(!KEYS.length) return;
     var lines = buildFlagLines(entry);
     if(!lines.length) return;
     var sig = lines.join("\n");
@@ -1119,7 +1123,7 @@ function appMain(){
         return false;
       });
     }
-    Promise.all(EMAIL_ALERT_KEYS.map(function(k){ return post(k, 1); })).then(function(results){
+    Promise.all(KEYS.map(function(k){ return post(k, 1); })).then(function(results){
       var failed = results.filter(function(ok){ return !ok; }).length;
       if(!failed){
         /* remember exactly what was emailed so a later save only re-sends if something changed */
