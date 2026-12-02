@@ -688,6 +688,32 @@ function appMain(){
   }
 
   /* ---------- TAB: Reorder Dashboard ---------- */
+  /* ---------- how many times has an item been flagged ---------- */
+  function shiftDateStr(ds, days){
+    var d = new Date(ds + "T12:00:00"); d.setDate(d.getDate() + days);
+    return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0");
+  }
+  /* nights (counts) on or before refDate on which this item was flagged: overall, at this location, and in the 30 days up to refDate */
+  function flagStats(id, loc, refDate){
+    var cutoff = shiftDateStr(refDate, -29), total = 0, here = 0, recent = 0;
+    STATE.entries.forEach(function(e){
+      if(e.nothingToRestock || e.date > refDate) return;
+      if(!(e.restocks||[]).some(function(r){ return r.id===id; })) return;
+      total++;
+      if(e.location===loc) here++;
+      if(e.date >= cutoff) recent++;
+    });
+    return {total:total, here:here, recent:recent};
+  }
+  function flagStatsHtml(id, loc, refDate){
+    var st = flagStats(id, loc, refDate);
+    return '<span class="pill pill-reorder">'+st.total+'×</span><div class="helper" style="margin:4px 0 0;font-size:0.75rem">'+st.here+' at '+escapeHtml(loc)+' · '+st.recent+' in last 30 days</div>';
+  }
+  function flagStatsText(id, loc, refDate){
+    var st = flagStats(id, loc, refDate);
+    return "flagged " + st.total + (st.total===1 ? " time" : " times") + " in total (" + st.here + " at " + loc + ", " + st.recent + " in the last 30 days)";
+  }
+
   function aggregateAllRestocks(){
     var map = {};
     STATE.entries.forEach(function(e){
@@ -755,13 +781,13 @@ function appMain(){
       if(!restocks.length){
         out += '<div class="banner banner-good">Nothing needed restocking tonight.</div>';
       } else {
-        out += '<div class="table-wrap"><table><thead><tr><th>Category</th><th>Item</th><th>Note</th><th>Status</th></tr></thead><tbody>';
+        out += '<div class="table-wrap"><table><thead><tr><th>Category</th><th>Item</th><th>Note</th><th>Times flagged</th><th>Status</th></tr></thead><tbody>';
         restocks.forEach(function(r){
           var it = findCatalogItem(r.id);
           var cat = it ? it.tab + (it.subcategory ? " · "+it.subcategory : "") : "—";
           var rkey = "r:"+r.id;
-          out += '<tr'+(getCompletion(entry, rkey)?' class="row-done"':'')+'><td>'+escapeHtml(cat)+'</td><td>'+escapeHtml(it?displayName(it):r.id)+'</td><td>'+escapeHtml(r.note||"")+'</td><td>'+completionControl(entry, rkey)+'</td></tr>';
-          allReorders.push({loc:loc, tab: it?it.tab:"", name: it?displayName(it):r.id, note:r.note||"", done: !!getCompletion(entry, rkey)});
+          out += '<tr'+(getCompletion(entry, rkey)?' class="row-done"':'')+'><td>'+escapeHtml(cat)+'</td><td>'+escapeHtml(it?displayName(it):r.id)+'</td><td>'+escapeHtml(r.note||"")+'</td><td>'+flagStatsHtml(r.id, loc, date)+'</td><td>'+completionControl(entry, rkey)+'</td></tr>';
+          allReorders.push({id:r.id, loc:loc, tab: it?it.tab:"", name: it?displayName(it):r.id, note:r.note||"", done: !!getCompletion(entry, rkey)});
         });
         out += '</tbody></table></div>';
       }
@@ -772,12 +798,12 @@ function appMain(){
     if(!allReorders.length){
       out += '<div class="banner banner-good">Nothing needs restocking anywhere tonight — no order needed.</div>';
     } else {
-      out += '<div class="table-wrap"><table><thead><tr><th>Location</th><th>Category</th><th>Item</th><th>Note</th><th>Status</th></tr></thead><tbody>';
+      out += '<div class="table-wrap"><table><thead><tr><th>Location</th><th>Category</th><th>Item</th><th>Note</th><th>Times flagged</th><th>Status</th></tr></thead><tbody>';
       allReorders.forEach(function(r){
-        out += '<tr'+(r.done?' class="row-done"':'')+'><td>'+escapeHtml(r.loc)+'</td><td>'+escapeHtml(r.tab)+'</td><td>'+escapeHtml(r.name)+'</td><td>'+escapeHtml(r.note)+'</td><td>'+(r.done?'<span class="pill pill-ok">Completed</span>':'<span class="pill pill-warn">Open</span>')+'</td></tr>';
+        out += '<tr'+(r.done?' class="row-done"':'')+'><td>'+escapeHtml(r.loc)+'</td><td>'+escapeHtml(r.tab)+'</td><td>'+escapeHtml(r.name)+'</td><td>'+escapeHtml(r.note)+'</td><td>'+flagStatsHtml(r.id, r.loc, date)+'</td><td>'+(r.done?'<span class="pill pill-ok">Completed</span>':'<span class="pill pill-warn">Open</span>')+'</td></tr>';
       });
       out += '</tbody></table></div>';
-      var listText = allReorders.map(function(r){ return r.loc+" — "+r.name+" ("+r.tab+")"+(r.note?": "+r.note:""); }).join("\n");
+      var listText = allReorders.map(function(r){ return r.loc+" — "+r.name+" ("+r.tab+")"+(r.note?": "+r.note:"")+" — "+flagStatsText(r.id, r.loc, date); }).join("\n");
       out += '<label style="margin-top:14px" for="order-text">Plain-text version (select all to copy)</label><textarea id="order-text" class="copy-box" rows="'+Math.min(allReorders.length+1,10)+'" readonly onclick="this.select()">'+escapeHtml(listText)+'</textarea>';
     }
     out += '</div>';
@@ -855,10 +881,10 @@ function appMain(){
         if(!restocks.length){
           out += '<div class="banner banner-good">Nothing needed restocking.</div>';
         } else {
-          out += '<div class="table-wrap"><table><thead><tr><th>Category</th><th>Item</th><th>Note</th><th>Status</th></tr></thead><tbody>';
+          out += '<div class="table-wrap"><table><thead><tr><th>Category</th><th>Item</th><th>Note</th><th>Times flagged</th><th>Status</th></tr></thead><tbody>';
           restocks.forEach(function(r){
             var it = findCatalogItem(r.id);
-            out += '<tr><td>'+escapeHtml(it?it.tab:"—")+'</td><td>'+escapeHtml(it?displayName(it):r.id)+'</td><td>'+escapeHtml(r.note||"")+'</td><td>'+completionControl(e,"r:"+r.id)+'</td></tr>';
+            out += '<tr><td>'+escapeHtml(it?it.tab:"—")+'</td><td>'+escapeHtml(it?displayName(it):r.id)+'</td><td>'+escapeHtml(r.note||"")+'</td><td>'+flagStatsHtml(r.id, e.location, e.date)+'</td><td>'+completionControl(e,"r:"+r.id)+'</td></tr>';
           });
           out += '</tbody></table></div>';
         }
@@ -1048,6 +1074,19 @@ function appMain(){
     rs.forEach(function(r){ lines.push("RESTOCK: " + catalogItemLabel(r.id) + (r.note ? " — " + r.note : "")); });
     return lines;
   }
+  /* the floor-lead checklist: one tick-box line per flagged item, with how often each item has been flagged */
+  function buildVerifyLines(e){
+    var lines = [];
+    if(frontDeskAnyFlag(e.frontDesk)) lines.push("☐ FRONT DESK & SALON: " + (e.frontDesk.detail||""));
+    if(lateCancelsAnyFlag(e.lateCancels)) lines.push("☐ LATE CANCELS & NO-SHOWS: " + (e.lateCancels.detail||""));
+    if(e.cleaning && e.cleaning !== CLEANING_OK) lines.push("☐ CLEANING NOT FINISHED: " + e.cleaning);
+    if(e.opsNotes && e.opsNotes !== OPS_OK) lines.push("☐ OPERATIONAL NOTE: " + e.opsNotes);
+    var rs = e.nothingToRestock ? [] : (e.restocks||[]);
+    rs.forEach(function(r){
+      lines.push("☐ RESTOCK: " + catalogItemLabel(r.id) + (r.note ? " — " + r.note : "") + "  [" + flagStatsText(r.id, e.location, e.date) + "]");
+    });
+    return lines;
+  }
   function sendFlagEmail(entry, prevEntry){
     if(!EMAIL_ALERT_KEYS.length) return;
     var lines = buildFlagLines(entry);
@@ -1063,7 +1102,9 @@ function appMain(){
     var subject = "EOD flag" + (updated ? " (updated)" : "") + " — " + entry.location + " — " + formatDateLong(entry.date);
     var message = entry.location + " · " + formatDateLong(entry.date) + "\nClosed by: " + (entry.closer||"unknown") + "\n" +
       "Flagged items in this count: " + lines.length + "\n\n" +
-      lines.join("\n\n") + "\n\nOpen the dashboard to mark items Completed:\n" + location.href.split("#")[0].split("?")[0];
+      "FLOOR LEAD VERIFY LIST — check each item and tick the box:\n\n" +
+      buildVerifyLines(entry).join("\n\n") + "\n\nVerified by: ____________________   Time: ____________\n\n" +
+      "Dashboard:\n" + location.href.split("#")[0].split("?")[0];
     function post(key, attempt){
       /* keepalive lets the request finish even if the closer closes the tab right after saving */
       return fetch(EMAIL_ENDPOINT, {
