@@ -258,8 +258,10 @@ function appMain(){
     historyOpen: {},
     manageDraft: null,
     photoView: null,
+    verify: null,
     saving: false
   };
+  var entriesLoaded = false;
 
   var ICONS = {
     count: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>',
@@ -291,7 +293,7 @@ function appMain(){
     app.innerHTML =
       '<div class="topbar"><div class="topbar-inner">' +
         '<div class="brand"><img class="brand-logo" src="'+LOGO_SRC+'" alt="Blo Blow Dry Bar"><span class="mark">End of Day (EOD) Operational Updates</span></div>' +
-        renderTabBar() +
+        (ui.verify ? '' : renderTabBar()) +
       '</div></div>' +
       '<div class="shell"><main id="tabpanel">' + renderActiveTab() + '</main></div>' +
       renderPhotoLightbox() +
@@ -343,6 +345,7 @@ function appMain(){
   }
 
   function renderActiveTab(){
+    if(ui.verify) return renderVerify();
     if(ui.tab==="count") return renderCount();
     if(ui.tab==="dashboard") return renderDashboard();
     if(ui.tab==="history") return renderHistory();
@@ -1083,29 +1086,115 @@ function appMain(){
     return lines;
   }
   /* shows managers whether the flag email for a saved count actually went out */
+  var VERIFY_FEATURE_START = "2026-12-03T00:00:00Z";  /* counts saved before this were emailed without a verify link */
   function alertStatusHtml(e){
     var lines = buildFlagLines(e);
     if(!lines.length) return '';
+    var out = '';
     var sent = e.alertSig && e.alertSig === lines.join("\n");
-    if(sent) return '<div class="alert-status"><span class="pill pill-ok">✓ Flag email sent'+(e.alertAt ? ' '+formatTime(e.alertAt) : '')+'</span></div>';
-    if(e.alertAt || (e.submittedAt && e.submittedAt >= ALERT_FEATURE_START)){
-      return '<div class="alert-status"><span class="pill pill-warn">⚠ Flag email not confirmed</span> <span class="helper" style="margin:0">Open Tonight’s Count for this night and tap Save again to resend.</span></div>';
+    if(sent) out += '<span class="pill pill-ok">✓ Flag email sent'+(e.alertAt ? ' '+formatTime(e.alertAt) : '')+'</span>';
+    else if(e.alertAt || (e.submittedAt && e.submittedAt >= ALERT_FEATURE_START)){
+      out += '<span class="pill pill-warn">⚠ Flag email not confirmed</span> <span class="helper" style="margin:0">Open Tonight’s Count for this night and tap Save again to resend.</span>';
     }
-    return '';
+    var ver = verificationOf(e);
+    if(ver && ver.current) out += ' <span class="pill pill-ok">✓ Verified by '+escapeHtml(ver.v.by)+' · '+escapeHtml(formatCompletedAt(ver.v.at))+'</span>';
+    else if(ver) out += ' <span class="pill pill-warn">Changed after '+escapeHtml(ver.v.by)+' verified it · needs re-verify</span>';
+    else if(sent && e.submittedAt && e.submittedAt >= VERIFY_FEATURE_START) out += ' <span class="pill pill-warn">Awaiting floor-lead verification</span>';
+    return out ? '<div class="alert-status">'+out+'</div>' : '';
   }
 
   /* the floor-lead checklist: one tick-box line per flagged item, with how often each item has been flagged */
-  function buildVerifyLines(e){
-    var lines = [];
-    if(frontDeskAnyFlag(e.frontDesk)) lines.push("☐ FRONT DESK & SALON: " + (e.frontDesk.detail||""));
-    if(lateCancelsAnyFlag(e.lateCancels)) lines.push("☐ LATE CANCELS & NO-SHOWS: " + (e.lateCancels.detail||""));
-    if(e.cleaning && e.cleaning !== CLEANING_OK) lines.push("☐ CLEANING NOT FINISHED: " + e.cleaning);
-    if(e.opsNotes && e.opsNotes !== OPS_OK) lines.push("☐ OPERATIONAL NOTE: " + e.opsNotes);
+  function buildVerifyItems(e){
+    var items = [];
+    if(frontDeskAnyFlag(e.frontDesk)) items.push("FRONT DESK & SALON: " + (e.frontDesk.detail||""));
+    if(lateCancelsAnyFlag(e.lateCancels)) items.push("LATE CANCELS & NO-SHOWS: " + (e.lateCancels.detail||""));
+    if(e.cleaning && e.cleaning !== CLEANING_OK) items.push("CLEANING NOT FINISHED: " + e.cleaning);
+    if(e.opsNotes && e.opsNotes !== OPS_OK) items.push("OPERATIONAL NOTE: " + e.opsNotes);
     var rs = e.nothingToRestock ? [] : (e.restocks||[]);
     rs.forEach(function(r, i){
-      lines.push("☐ RESTOCK " + (i+1) + " of " + rs.length + ": " + catalogItemLabel(r.id) + (r.note ? " — " + r.note : "") + "  [" + flagStatsText(r.id, e.location, e.date) + "]");
+      items.push("RESTOCK " + (i+1) + " of " + rs.length + ": " + catalogItemLabel(r.id) + (r.note ? " — " + r.note : "") + "  [" + flagStatsText(r.id, e.location, e.date) + "]");
     });
-    return lines;
+    return items;
+  }
+  function buildVerifyLines(e){
+    return buildVerifyItems(e).map(function(t){ return "☐ " + t; });
+  }
+
+  /* ---------- floor-lead verification (opened from the link in the flag email) ---------- */
+  function verifyUrl(e){
+    var base = location.href.split("#")[0].split("?")[0];
+    return base + "?verify=1&loc=" + encodeURIComponent(e.location) + "&date=" + encodeURIComponent(e.date) + (DRY_RUN ? "&dryrun=1" : "");
+  }
+  /* a verification only counts while the flagged items are the same as when it was done */
+  function verificationOf(e){
+    var v = e && e.verification;
+    if(!v || !v.by) return null;
+    return {v:v, current: v.sig === buildFlagLines(e).join("\n")};
+  }
+  function setVerification(date, loc, by){
+    var e = getEntry(date, loc);
+    if(!e) return;
+    var lines = buildFlagLines(e);
+    var v = {by:by, at:new Date().toISOString(), sig:lines.join("\n"), items:lines.length};
+    e.verification = v;
+    try{ localStorage.setItem("eod-verify-name", by); }catch(err){}
+    render();
+    if(DRY_RUN){ showToast("Dry run: nothing was saved."); return; }
+    ENTRIES_COL.doc(entryDocId(loc, date)).set({verification:v}, {merge:true}).then(function(){
+      showToast("Verified. Thank you, " + by + ".");
+    }).catch(function(err){
+      showToast("That didn’t actually save — " + (err && err.message ? err.message : "check your connection") + ".");
+    });
+  }
+  function leaveVerify(){
+    ui.verify = null;
+    try{ history.replaceState(null, "", location.href.split("#")[0].split("?")[0] + (DRY_RUN ? "?dryrun=1" : "")); }catch(err){}
+    render();
+  }
+  function renderVerify(){
+    var vv = ui.verify;
+    var leave = '<div style="margin-top:14px"><button type="button" class="btn btn-sm" data-action="leave-verify">Open the full EOD app</button></div>';
+    var e = getEntry(vv.date, vv.loc);
+    if(!e){
+      return '<div class="card verify-card"><p class="category-title">Floor lead verification</p>' +
+        '<h2>' + (entriesLoaded ? 'Count not found' : 'Loading the count…') + '</h2>' +
+        '<p class="helper">' + (entriesLoaded
+          ? 'There is no saved count for ' + escapeHtml(vv.loc) + ' on ' + escapeHtml(vv.date) + '. Check that you opened the newest email.'
+          : 'One moment while the count loads.') + '</p>' + leave + '</div>';
+    }
+    var items = buildVerifyItems(e);
+    var ver = verificationOf(e);
+    var done = !!(ver && ver.current);
+    var ticked = items.filter(function(t, i){ return vv.ticks[i]; }).length;
+    var html = '<div class="card verify-card"><p class="category-title">Floor lead verification</p>' +
+      '<h2>' + escapeHtml(e.location) + ' · ' + escapeHtml(formatDateLong(e.date)) + '</h2>' +
+      '<p class="helper" style="margin-top:0">Closed by ' + escapeHtml(e.closer||"unknown") + '</p>';
+    if(!items.length){
+      return html + '<div class="banner banner-info">Nothing is flagged on this count, so there is nothing to verify.</div>' + leave + '</div>';
+    }
+    if(done){
+      html += '<div class="banner banner-good">' + ICONS.check + '<div><strong>Verified by ' + escapeHtml(ver.v.by) + '</strong><br>' +
+        escapeHtml(formatCompletedAt(ver.v.at)) + ' · ' + items.length + ' item' + (items.length===1?'':'s') + ' checked</div></div>';
+    } else if(ver){
+      html += '<div class="banner banner-warn">' + ICONS.warn + '<div><strong>This count changed after ' + escapeHtml(ver.v.by) + ' verified it.</strong><br>Please check the list below again and verify.</div></div>';
+    } else {
+      html += '<div class="banner banner-info"><div>Check each item in the salon, tick it, then enter your name and tap <strong>Mark verified</strong>. The system records your name and the time.</div></div>';
+    }
+    html += '<div class="verify-list">' + items.map(function(t, i){
+      return '<label class="check-row verify-item">' +
+        (done ? '<span class="verify-tick">' + ICONS.check + '</span>' : '<input type="checkbox" data-action="verify-tick" data-id="'+i+'"'+(vv.ticks[i]?' checked':'')+'>') +
+        '<span>' + escapeHtml(t) + '</span></label>';
+    }).join("") + '</div>';
+    if(!done){
+      html += '<div class="verify-form">' +
+        '<div class="verify-count">' + ticked + ' of ' + items.length + ' checked ' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-action="verify-all">Tick all</button></div>' +
+        '<div class="field grow"><label for="verify-name" class="helper" style="margin:0 0 4px;display:block">Your name</label>' +
+        '<input type="text" id="verify-name" data-action="set-verify-name" value="'+escapeHtml(vv.name||"")+'" placeholder="Floor lead name" autocomplete="name"></div>' +
+        '<button type="button" class="btn btn-primary" data-action="verify-submit" style="margin-top:12px;width:100%">'+ICONS.check+' Mark verified</button>' +
+        '</div>';
+    }
+    return html + leave + '</div>';
   }
   function sendFlagEmail(entry, prevEntry){
     /* each address gets every location (loc:null) or only its own location's counts */
@@ -1132,7 +1221,9 @@ function appMain(){
       "NOTES FLAGGED: " + noteCount + "\n" +
       "TOTAL TO VERIFY: " + lines.length + "\n\n" +
       "FLOOR LEAD VERIFY LIST — check each item and tick the box:\n\n" +
-      buildVerifyLines(entry).join("\n\n") + "\n\nVerified by: ____________________   Time: ____________\n\n" +
+      buildVerifyLines(entry).join("\n\n") + "\n\n" +
+      "WHEN EVERYTHING IS CHECKED, TAP THIS LINK, enter your name and tap Mark verified. The EOD system records your name and the time automatically:\n" +
+      verifyUrl(entry) + "\n\n" +
       "Dashboard:\n" + location.href.split("#")[0].split("?")[0];
     function post(key, attempt){
       /* keepalive lets the request finish even if the closer closes the tab right after saving */
@@ -1274,6 +1365,7 @@ function appMain(){
       completions: keptCompletions,
       alertSig: (prevEntry && prevEntry.alertSig) ? prevEntry.alertSig : null,
       alertAt: (prevEntry && prevEntry.alertAt) ? prevEntry.alertAt : null,
+      verification: (prevEntry && prevEntry.verification) ? prevEntry.verification : null,
       submittedAt: new Date().toISOString()
     };
     saveEntry(entry, "Saved tonight’s restock list for " + loc + ".");
@@ -1328,6 +1420,9 @@ function appMain(){
         ui.count.selected[inp.getAttribute("data-id")] = inp.value;
       });
     });
+
+    var verifyName = app.querySelector('[data-action="set-verify-name"]');
+    if(verifyName) verifyName.addEventListener("input", function(){ if(ui.verify) ui.verify.name = verifyName.value; });
 
     var dateInput = app.querySelector('[data-action="set-date"]');
     if(dateInput) dateInput.addEventListener("change", function(){ ui.count.date = dateInput.value; ui.count._loadedFor=null; render(); });
@@ -1419,6 +1514,24 @@ function appMain(){
       if(e.target.closest('[data-keep]') ) return;
       ui.photoView = null; render(); return;
     }
+    if(action==="verify-tick"){ if(ui.verify){ ui.verify.ticks[el.getAttribute("data-id")] = !!el.checked; render(); } return; }
+    if(action==="verify-all"){
+      var ve = ui.verify && getEntry(ui.verify.date, ui.verify.loc);
+      if(ve){ buildVerifyItems(ve).forEach(function(t, i){ ui.verify.ticks[i] = true; }); render(); }
+      return;
+    }
+    if(action==="verify-submit"){
+      var vv = ui.verify, vE = vv && getEntry(vv.date, vv.loc);
+      if(!vE) return;
+      var vItems = buildVerifyItems(vE);
+      var vName = (vv.name||"").trim();
+      if(!vName){ showToast("Enter your name first."); return; }
+      var vLeft = vItems.filter(function(t, i){ return !vv.ticks[i]; }).length;
+      if(vLeft){ showToast(vLeft + " item" + (vLeft===1?"":"s") + " not ticked yet. Tick each one after you check it."); return; }
+      setVerification(vv.date, vv.loc, vName);
+      return;
+    }
+    if(action==="leave-verify"){ leaveVerify(); return; }
     if(action==="tab"){ ui.tab = el.getAttribute("data-tab"); render(); }
     else if(action==="pick-location"){ selectLocation(el.getAttribute("data-loc")); }
     else if(action==="set-catalog-tab"){ ui.count.catalogTab = el.getAttribute("data-tab"); render(); }
@@ -1463,7 +1576,7 @@ function appMain(){
   /* ---------- boot ---------- */
   function injectStyle(){
     var style = document.createElement("style");
-    style.textContent = CSS_TEXT;
+    style.textContent = CSS_TEXT + "\n.verify-card{max-width:640px;margin:22px auto}\n.verify-list{display:flex;flex-direction:column;margin:14px 0 4px}\n.verify-item{align-items:flex-start;padding:11px 2px;border-bottom:1px solid var(--line);margin:0;line-height:1.4}\n.verify-item input[type=checkbox]{width:24px;height:24px;margin-top:0}\n.verify-tick{width:22px;height:22px;flex:none;color:var(--good)}\n.verify-tick svg{width:22px;height:22px}\n.verify-form{margin-top:16px}\n.verify-card .btn svg,.verify-card .banner svg{width:18px;height:18px;flex:none}\n.verify-count{display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:0.9rem;margin-bottom:10px;color:var(--ink-muted)}\n";
     document.head.appendChild(style);
   }
 
@@ -1490,12 +1603,20 @@ function appMain(){
       var entries = [];
       qs.forEach(function(doc){ entries.push(doc.data()); });
       STATE.entries = entries;
+      if(!qs.metadata || !qs.metadata.fromCache || entries.length) entriesLoaded = true;
       render();
     }, function(err){
       showToast("Couldn’t connect to the shared database — check your Firebase setup.");
     });
   }
 
+  if(/[?&]verify=1(&|$)/.test(location.search)){
+    var vq = null;
+    try{ vq = new URLSearchParams(location.search); }catch(err){}
+    var savedName = "";
+    try{ savedName = localStorage.getItem("eod-verify-name") || ""; }catch(err){}
+    if(vq) ui.verify = {loc: vq.get("loc")||"", date: vq.get("date")||"", ticks:{}, name:savedName};
+  }
   injectStyle();
   render();
   startFirebaseSync();
