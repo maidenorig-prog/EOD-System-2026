@@ -1474,7 +1474,9 @@ function appMain(){
         STATE.catalog = d.catalog || STATE.catalog;
         STATE.locations = d.locations || STATE.locations;
         STATE.catalogTabs = d.catalogTabs || STATE.catalogTabs;
-      } else {
+      } else if(snap.metadata && snap.metadata.fromCache){
+        /* offline or still connecting: "not found" here is not proof the settings are missing, so never write defaults over them */
+      } else if(!DRY_RUN){
         CONFIG_REF.set({ catalog: STATE.catalog, locations: STATE.locations, catalogTabs: STATE.catalogTabs }).catch(function(err){
           showToast("Couldn’t create the shared database — check your Firebase setup.");
         });
