@@ -736,6 +736,64 @@ function appMain(){
     });
     return Object.keys(map).map(function(k){ return map[k]; });
   }
+  /* ---------- confirmed restock list (items the floor lead marked "restock needed") ---------- */
+  function confirmedRows(date){
+    var rows = [], waiting = [], notNeeded = 0;
+    allLocations().forEach(function(loc){
+      var e = getEntry(date, loc);
+      if(!e) return;
+      var rs = e.nothingToRestock ? [] : (e.restocks||[]);
+      if(!rs.length) return;
+      var fc = floorCheckSummary(e);
+      if(!fc){ waiting.push(loc + " (" + rs.length + " item" + (rs.length===1?"":"s") + ")"); return; }
+      notNeeded += fc.no.length;
+      fc.need.forEach(function(r){ rows.push({loc:loc, label:r.label, note:r.note, closer:e.closer||"", by:fc.ver.v.by, at:fc.ver.v.at}); });
+      if(fc.pending.length) waiting.push(loc + " (" + fc.pending.length + " not rechecked)");
+    });
+    return {rows:rows, waiting:waiting, notNeeded:notNeeded};
+  }
+  function csvCell(v){ v = String(v==null ? "" : v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g,'""') + '"' : v; }
+  function confirmedTable(date, sep){
+    var c = confirmedRows(date);
+    var head = ["Date","Location","Item to restock","Floor lead note","Closed by","Verified by","Verified at"];
+    var lines = [head].concat(c.rows.map(function(r){ return [date, r.loc, r.label, r.note, r.closer, r.by, formatCompletedAt(r.at)]; }));
+    return lines.map(function(row){ return row.map(function(cell){ return sep===","? csvCell(cell) : String(cell).replace(/[\t\n]/g," "); }).join(sep); }).join("\n");
+  }
+  function confirmedListCard(date){
+    var c = confirmedRows(date);
+    var out = '<div class="card"><div class="card-head"><h2>Confirmed restock list for '+formatDateLong(date)+'</h2></div>' +
+      '<p class="helper" style="margin-top:-6px">Only items the floor lead rechecked and marked “Restock needed”, with their note.</p>';
+    if(c.waiting.length){
+      out += '<div class="banner banner-warn" style="margin-bottom:12px">'+ICONS.warn+'<div>Waiting for the floor lead to recheck: '+escapeHtml(c.waiting.join(", "))+'.</div></div>';
+    }
+    if(!c.rows.length){
+      if(!c.waiting.length) out += '<div class="banner banner-good">After the floor check, nothing needs restocking.</div>';
+      return out + '</div>';
+    }
+    out += '<div class="table-wrap"><table><thead><tr><th>Location</th><th>Item to restock</th><th>Floor lead note</th><th>Verified by</th></tr></thead><tbody>' +
+      c.rows.map(function(r){ return '<tr><td>'+escapeHtml(r.loc)+'</td><td>'+escapeHtml(r.label)+'</td><td>'+escapeHtml(r.note)+'</td><td>'+escapeHtml(r.by)+' · '+escapeHtml(formatCompletedAt(r.at))+'</td></tr>'; }).join("") +
+      '</tbody></table></div>';
+    if(c.notNeeded) out += '<p class="helper">'+c.notNeeded+' flagged item'+(c.notNeeded===1?'':'s')+' turned out not to need restocking (see the Floor check column above).</p>';
+    out += '<div class="row" style="margin-top:12px;gap:10px;flex-wrap:wrap">' +
+      '<button type="button" class="btn btn-primary btn-sm" data-action="download-confirmed" data-date="'+escapeHtml(date)+'">Download CSV (opens in Google Sheets or Excel)</button>' +
+      '<button type="button" class="btn btn-sm" data-action="copy-confirmed" data-date="'+escapeHtml(date)+'">Copy for Google Sheets</button></div>';
+    return out + '</div>';
+  }
+  function downloadConfirmed(date){
+    var csv = "\ufeff" + confirmedTable(date, ",");
+    var blob = new Blob([csv], {type:"text/csv;charset=utf-8"});
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = "restock-needed-" + date + ".csv";
+    document.body.appendChild(a); a.click();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 500);
+  }
+  function copyConfirmed(date){
+    var text = confirmedTable(date, "\t");
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(function(){ showToast("Copied. Paste it into a Google Sheet."); }, function(){ showToast("Couldn’t copy automatically. Use Download CSV instead."); });
+    } else showToast("Couldn’t copy automatically. Use Download CSV instead.");
+  }
+
   function renderDashboard(){
     var dates = allDatesDesc();
     if(!dates.length){
@@ -786,26 +844,27 @@ function appMain(){
       if(!restocks.length){
         out += '<div class="banner banner-good">Nothing needed restocking tonight.</div>';
       } else {
-        out += '<div class="table-wrap"><table><thead><tr><th>Category</th><th>Item</th><th>Note</th><th>Times flagged</th><th>Status</th></tr></thead><tbody>';
+        out += '<div class="table-wrap"><table><thead><tr><th>Category</th><th>Item</th><th>Note</th><th>Times flagged</th><th>Floor check</th><th>Status</th></tr></thead><tbody>';
         restocks.forEach(function(r){
           var it = findCatalogItem(r.id);
           var cat = it ? it.tab + (it.subcategory ? " · "+it.subcategory : "") : "—";
           var rkey = "r:"+r.id;
-          out += '<tr'+(getCompletion(entry, rkey)?' class="row-done"':'')+'><td>'+escapeHtml(cat)+'</td><td>'+escapeHtml(it?displayName(it):r.id)+'</td><td>'+escapeHtml(r.note||"")+'</td><td>'+flagStatsHtml(r.id, loc, date)+'</td><td>'+completionControl(entry, rkey)+'</td></tr>';
-          allReorders.push({id:r.id, loc:loc, tab: it?it.tab:"", name: it?displayName(it):r.id, note:r.note||"", done: !!getCompletion(entry, rkey)});
+          out += '<tr'+(getCompletion(entry, rkey)?' class="row-done"':'')+'><td>'+escapeHtml(cat)+'</td><td>'+escapeHtml(it?displayName(it):r.id)+'</td><td>'+escapeHtml(r.note||"")+'</td><td>'+flagStatsHtml(r.id, loc, date)+'</td><td>'+floorCheckCell(entry, r.id)+'</td><td>'+completionControl(entry, rkey)+'</td></tr>';
+          allReorders.push({id:r.id, loc:loc, tab: it?it.tab:"", name: it?displayName(it):r.id, note:r.note||"", done: !!getCompletion(entry, rkey), entry:entry});
         });
         out += '</tbody></table></div>';
       }
       out += '</div>';
     });
 
+    out += confirmedListCard(date);
     out += '<div class="card"><div class="card-head"><h2>Order list for '+formatDateLong(date)+'</h2></div>';
     if(!allReorders.length){
       out += '<div class="banner banner-good">Nothing needs restocking anywhere tonight — no order needed.</div>';
     } else {
-      out += '<div class="table-wrap"><table><thead><tr><th>Location</th><th>Category</th><th>Item</th><th>Note</th><th>Times flagged</th><th>Status</th></tr></thead><tbody>';
+      out += '<div class="table-wrap"><table><thead><tr><th>Location</th><th>Category</th><th>Item</th><th>Note</th><th>Times flagged</th><th>Floor check</th><th>Status</th></tr></thead><tbody>';
       allReorders.forEach(function(r){
-        out += '<tr'+(r.done?' class="row-done"':'')+'><td>'+escapeHtml(r.loc)+'</td><td>'+escapeHtml(r.tab)+'</td><td>'+escapeHtml(r.name)+'</td><td>'+escapeHtml(r.note)+'</td><td>'+flagStatsHtml(r.id, r.loc, date)+'</td><td>'+(r.done?'<span class="pill pill-ok">Completed</span>':'<span class="pill pill-warn">Open</span>')+'</td></tr>';
+        out += '<tr'+(r.done?' class="row-done"':'')+'><td>'+escapeHtml(r.loc)+'</td><td>'+escapeHtml(r.tab)+'</td><td>'+escapeHtml(r.name)+'</td><td>'+escapeHtml(r.note)+'</td><td>'+flagStatsHtml(r.id, r.loc, date)+'</td><td>'+floorCheckCell(r.entry, r.id)+'</td><td>'+(r.done?'<span class="pill pill-ok">Completed</span>':'<span class="pill pill-warn">Open</span>')+'</td></tr>';
       });
       out += '</tbody></table></div>';
       var listText = allReorders.map(function(r){ return r.loc+" — "+r.name+" ("+r.tab+")"+(r.note?": "+r.note:"")+" — "+flagStatsText(r.id, r.loc, date); }).join("\n");
@@ -886,10 +945,10 @@ function appMain(){
         if(!restocks.length){
           out += '<div class="banner banner-good">Nothing needed restocking.</div>';
         } else {
-          out += '<div class="table-wrap"><table><thead><tr><th>Category</th><th>Item</th><th>Note</th><th>Times flagged</th><th>Status</th></tr></thead><tbody>';
+          out += '<div class="table-wrap"><table><thead><tr><th>Category</th><th>Item</th><th>Note</th><th>Times flagged</th><th>Floor check</th><th>Status</th></tr></thead><tbody>';
           restocks.forEach(function(r){
             var it = findCatalogItem(r.id);
-            out += '<tr><td>'+escapeHtml(it?it.tab:"—")+'</td><td>'+escapeHtml(it?displayName(it):r.id)+'</td><td>'+escapeHtml(r.note||"")+'</td><td>'+flagStatsHtml(r.id, e.location, e.date)+'</td><td>'+completionControl(e,"r:"+r.id)+'</td></tr>';
+            out += '<tr><td>'+escapeHtml(it?it.tab:"—")+'</td><td>'+escapeHtml(it?displayName(it):r.id)+'</td><td>'+escapeHtml(r.note||"")+'</td><td>'+flagStatsHtml(r.id, e.location, e.date)+'</td><td>'+floorCheckCell(e, r.id)+'</td><td>'+completionControl(e,"r:"+r.id)+'</td></tr>';
           });
           out += '</tbody></table></div>';
         }
@@ -1097,24 +1156,33 @@ function appMain(){
       out += '<span class="pill pill-warn">⚠ Flag email not confirmed</span> <span class="helper" style="margin:0">Open Tonight’s Count for this night and tap Save again to resend.</span>';
     }
     var ver = verificationOf(e);
-    if(ver && ver.current) out += ' <span class="pill pill-ok">✓ Verified by '+escapeHtml(ver.v.by)+' · '+escapeHtml(formatCompletedAt(ver.v.at))+'</span>';
+    if(ver && ver.current){
+      var fcs = floorCheckSummary(e);
+      out += ' <span class="pill pill-ok">✓ Verified by '+escapeHtml(ver.v.by)+' · '+escapeHtml(formatCompletedAt(ver.v.at))+'</span>' +
+        (fcs && (fcs.need.length || fcs.no.length) ? ' <span class="pill pill-reorder">'+fcs.need.length+' need restock</span> <span class="pill pill-neutral">'+fcs.no.length+' not needed</span>' : '');
+    }
     else if(ver) out += ' <span class="pill pill-warn">Changed after '+escapeHtml(ver.v.by)+' verified it · needs re-verify</span>';
     else if(sent && e.submittedAt && e.submittedAt >= VERIFY_FEATURE_START) out += ' <span class="pill pill-warn">Awaiting floor-lead verification</span>';
     return out ? '<div class="alert-status">'+out+'</div>' : '';
   }
 
   /* the floor-lead checklist: one tick-box line per flagged item, with how often each item has been flagged */
-  function buildVerifyItems(e){
-    var items = [];
-    if(frontDeskAnyFlag(e.frontDesk)) items.push("FRONT DESK & SALON: " + (e.frontDesk.detail||""));
-    if(lateCancelsAnyFlag(e.lateCancels)) items.push("LATE CANCELS & NO-SHOWS: " + (e.lateCancels.detail||""));
-    if(e.cleaning && e.cleaning !== CLEANING_OK) items.push("CLEANING NOT FINISHED: " + e.cleaning);
-    if(e.opsNotes && e.opsNotes !== OPS_OK) items.push("OPERATIONAL NOTE: " + e.opsNotes);
+  function buildVerifyEntries(e){
+    var out = [];
+    if(frontDeskAnyFlag(e.frontDesk)) out.push({kind:"note", text:"FRONT DESK & SALON: " + (e.frontDesk.detail||"")});
+    if(lateCancelsAnyFlag(e.lateCancels)) out.push({kind:"note", text:"LATE CANCELS & NO-SHOWS: " + (e.lateCancels.detail||"")});
+    if(e.cleaning && e.cleaning !== CLEANING_OK) out.push({kind:"note", text:"CLEANING NOT FINISHED: " + e.cleaning});
+    if(e.opsNotes && e.opsNotes !== OPS_OK) out.push({kind:"note", text:"OPERATIONAL NOTE: " + e.opsNotes});
     var rs = e.nothingToRestock ? [] : (e.restocks||[]);
     rs.forEach(function(r, i){
-      items.push("RESTOCK " + (i+1) + " of " + rs.length + ": " + catalogItemLabel(r.id) + (r.note ? " — " + r.note : "") + "  [" + flagStatsText(r.id, e.location, e.date) + "]");
+      out.push({kind:"restock", id:r.id, n:i+1, total:rs.length, label:catalogItemLabel(r.id), note:r.note||"", stats:flagStatsText(r.id, e.location, e.date)});
     });
-    return items;
+    return out;
+  }
+  function buildVerifyItems(e){
+    return buildVerifyEntries(e).map(function(x){
+      return x.kind==="note" ? x.text : "RESTOCK " + x.n + " of " + x.total + ": " + x.label + (x.note ? " — " + x.note : "") + "  [" + x.stats + "]";
+    });
   }
   function buildVerifyLines(e){
     return buildVerifyItems(e).map(function(t){ return "☐ " + t; });
@@ -1131,25 +1199,104 @@ function appMain(){
     if(!v || !v.by) return null;
     return {v:v, current: v.sig === buildFlagLines(e).join("\n")};
   }
-  function setVerification(date, loc, by){
+  /* what the floor lead decided for each flagged restock item (only while the verification is current) */
+  function floorCheckSummary(e){
+    var ver = verificationOf(e);
+    if(!ver) return null;
+    var rs = e.nothingToRestock ? [] : (e.restocks||[]);
+    var ans = ver.v.answers || {};
+    var need = [], no = [], pending = [];
+    rs.forEach(function(r){
+      var a = ans[r.id];
+      var row = {id:r.id, label:catalogItemLabel(r.id), note:(a && a.note) || "", flagNote:r.note||""};
+      if(!a || typeof a.need !== "boolean") pending.push(row); else if(a.need) need.push(row); else no.push(row);
+    });
+    return {ver:ver, need:need, no:no, pending:pending};
+  }
+  function floorCheckCell(e, id){
+    var fc = floorCheckSummary(e);
+    if(!fc) return '<span class="helper" style="margin:0">—</span>';
+    var a = (fc.ver.v.answers || {})[id];
+    if(!a || typeof a.need !== "boolean") return '<span class="pill pill-neutral">Not checked</span>';
+    return '<span class="pill '+(a.need ? 'pill-reorder' : 'pill-ok')+'">'+(a.need ? 'Restock needed' : 'Not needed')+'</span>' +
+      (a.note ? '<div class="helper" style="margin:4px 0 0">'+escapeHtml(a.note)+'</div>' : '');
+  }
+  function emailKeysFor(loc){
+    return DRY_RUN ? [EMAIL_ALERTS[0].key] : EMAIL_ALERTS.filter(function(a){ return !a.loc || a.loc === loc; }).map(function(a){ return a.key; });
+  }
+  /* sends one email to every key; resolves with how many recipients failed (after one retry each) */
+  function postEmail(keys, subject, message){
+    function post(key, attempt){
+      return fetch(EMAIL_ENDPOINT, {
+        method: "POST", keepalive: true,
+        headers: {"Content-Type":"application/json", "Accept":"application/json"},
+        body: JSON.stringify({access_key:key, subject:subject, from_name:"Blo EOD System", message:message})
+      }).then(function(r){ return r.json(); }).then(function(j){
+        if(!j || !j.success) throw new Error("rejected");
+        return true;
+      }).catch(function(){
+        if(attempt < 2) return new Promise(function(res){ setTimeout(res, 1500); }).then(function(){ return post(key, attempt+1); });
+        return false;
+      });
+    }
+    return Promise.all(keys.map(function(k){ return post(k, 1); })).then(function(rs){ return rs.filter(function(ok){ return !ok; }).length; });
+  }
+  function sendVerifyEmail(e, isUpdate){
+    var fc = floorCheckSummary(e);
+    if(!fc) return;
+    var keys = emailKeysFor(e.location);
+    if(!keys.length) return;
+    var v = fc.ver.v;
+    function lines(rows){ return rows.map(function(r, i){ return (i+1) + ". " + r.label + (r.note ? " — " + r.note : ""); }).join("\n"); }
+    var noteFlags = buildVerifyEntries(e).filter(function(x){ return x.kind==="note"; }).map(function(x){ return "• " + x.text; });
+    var subject = (DRY_RUN ? "TEST (dry run, nothing saved) - " : "") + "EOD floor check" + (isUpdate ? " (updated)" : "") + " — " + e.location + " — " + formatDateLong(e.date) +
+      " — " + fc.need.length + " need restock, " + fc.no.length + " not needed";
+    var message = "FLOOR CHECK DONE — " + e.location + " · " + formatDateLong(e.date) + "\n" +
+      "Verified by: " + v.by + " — " + formatCompletedAt(v.at) + "\n" +
+      "Closed by: " + (e.closer||"unknown") + "\n\n" +
+      "RESTOCK NEEDED: " + fc.need.length + "\n" +
+      "NO RESTOCK NEEDED: " + fc.no.length + "\n\n" +
+      "ORDER THESE (floor lead confirmed):\n" + (fc.need.length ? lines(fc.need) : "(nothing — no item needs restocking)") + "\n\n" +
+      "NOT NEEDED AFTER RECHECK:\n" + (fc.no.length ? lines(fc.no) : "(none)") + "\n" +
+      (noteFlags.length ? "\nOTHER FLAGS THE FLOOR LEAD CHECKED:\n" + noteFlags.join("\n") + "\n" : "") +
+      "\nDashboard (copy / download the list):\n" + location.href.split("#")[0].split("?")[0];
+    return postEmail(keys, subject, message).then(function(failed){
+      if(ui.verify) ui.verify.emailFailed = failed > 0;
+      if(failed){ showToast("Verified and saved, but the floor-check email didn’t go to " + failed + " recipient" + (failed>1?"s":"") + ". Tap “Send the email again”."); }
+      else if(DRY_RUN){ showToast("Dry run: test email sent to the owner only. Nothing was saved."); }
+      render();
+    });
+  }
+  function setVerification(date, loc, by, answers){
     var e = getEntry(date, loc);
     if(!e) return;
     var lines = buildFlagLines(e);
-    var v = {by:by, at:new Date().toISOString(), sig:lines.join("\n"), items:lines.length};
+    var isUpdate = !!(e.verification && e.verification.by);
+    var v = {by:by, at:new Date().toISOString(), sig:lines.join("\n"), items:lines.length, answers:answers||{}};
     e.verification = v;
     try{ localStorage.setItem("eod-verify-name", by); }catch(err){}
     render();
-    if(DRY_RUN){ showToast("Dry run: nothing was saved."); return; }
+    if(DRY_RUN){ showToast("Dry run: nothing was saved."); sendVerifyEmail(e, isUpdate); return; }
     ENTRIES_COL.doc(entryDocId(loc, date)).set({verification:v}, {merge:true}).then(function(){
       showToast("Verified. Thank you, " + by + ".");
     }).catch(function(err){
       showToast("That didn’t actually save — " + (err && err.message ? err.message : "check your connection") + ".");
     });
+    sendVerifyEmail(e, isUpdate);
   }
   function leaveVerify(){
     ui.verify = null;
     try{ history.replaceState(null, "", location.href.split("#")[0].split("?")[0] + (DRY_RUN ? "?dryrun=1" : "")); }catch(err){}
     render();
+  }
+  function verifyProgress(e){
+    var vv = ui.verify, n = 0, total = 0;
+    buildVerifyEntries(e).forEach(function(x, i){
+      total++;
+      if(x.kind==="note"){ if(vv.ticks[i]) n++; }
+      else if(vv.ans[x.id] && typeof vv.ans[x.id].need === "boolean") n++;
+    });
+    return {done:n, total:total};
   }
   function renderVerify(){
     var vv = ui.verify;
@@ -1162,33 +1309,55 @@ function appMain(){
           ? 'There is no saved count for ' + escapeHtml(vv.loc) + ' on ' + escapeHtml(vv.date) + '. Check that you opened the newest email.'
           : 'One moment while the count loads.') + '</p>' + leave + '</div>';
     }
-    var items = buildVerifyItems(e);
+    var entries = buildVerifyEntries(e);
     var ver = verificationOf(e);
     var done = !!(ver && ver.current);
-    var ticked = items.filter(function(t, i){ return vv.ticks[i]; }).length;
+    var fc = floorCheckSummary(e);
+    var prog = verifyProgress(e);
+    var hasNotes = entries.some(function(x){ return x.kind==="note"; });
     var html = '<div class="card verify-card"><p class="category-title">Floor lead verification</p>' +
       '<h2>' + escapeHtml(e.location) + ' · ' + escapeHtml(formatDateLong(e.date)) + '</h2>' +
       '<p class="helper" style="margin-top:0">Closed by ' + escapeHtml(e.closer||"unknown") + '</p>';
-    if(!items.length){
+    if(!entries.length){
       return html + '<div class="banner banner-info">Nothing is flagged on this count, so there is nothing to verify.</div>' + leave + '</div>';
     }
     if(done){
       html += '<div class="banner banner-good">' + ICONS.check + '<div><strong>Verified by ' + escapeHtml(ver.v.by) + '</strong><br>' +
-        escapeHtml(formatCompletedAt(ver.v.at)) + ' · ' + items.length + ' item' + (items.length===1?'':'s') + ' checked</div></div>';
+        escapeHtml(formatCompletedAt(ver.v.at)) + ' · ' + fc.need.length + ' need restock, ' + fc.no.length + ' not needed</div></div>';
+      if(vv.emailFailed){
+        html += '<div class="banner banner-warn" style="margin-top:10px">' + ICONS.warn + '<div>The floor-check email did not go out. <button type="button" class="btn btn-sm" data-action="verify-resend" style="margin-left:6px">Send the email again</button></div></div>';
+      }
     } else if(ver){
       html += '<div class="banner banner-warn">' + ICONS.warn + '<div><strong>This count changed after ' + escapeHtml(ver.v.by) + ' verified it.</strong><br>Please check the list below again and verify.</div></div>';
     } else {
-      html += '<div class="banner banner-info"><div>Check each item in the salon, tick it, then enter your name and tap <strong>Mark verified</strong>. The system records your name and the time.</div></div>';
+      html += '<div class="banner banner-info"><div>Check each item in the salon. For every restock item choose <strong>Restock needed</strong> or <strong>No restock needed</strong> and add a short note if it helps (for example “completely out”, “2 left”, “found a whole case”). Then enter your name and tap <strong>Mark verified</strong>.</div></div>';
     }
-    html += '<div class="verify-list">' + items.map(function(t, i){
-      return '<label class="check-row verify-item">' +
-        (done ? '<span class="verify-tick">' + ICONS.check + '</span>' : '<input type="checkbox" data-action="verify-tick" data-id="'+i+'"'+(vv.ticks[i]?' checked':'')+'>') +
-        '<span>' + escapeHtml(t) + '</span></label>';
+    html += '<div class="verify-list">' + entries.map(function(x, i){
+      if(x.kind==="note"){
+        return '<label class="check-row verify-item">' +
+          (done ? '<span class="verify-tick">' + ICONS.check + '</span>' : '<input type="checkbox" data-action="verify-tick" data-id="'+i+'"'+(vv.ticks[i]?' checked':'')+'>') +
+          '<span>' + escapeHtml(x.text) + '</span></label>';
+      }
+      var head = '<div class="vr-name">RESTOCK ' + x.n + ' of ' + x.total + ': <strong>' + escapeHtml(x.label) + '</strong>' +
+        (x.note ? ' — ' + escapeHtml(x.note) : '') + '<div class="helper" style="margin:2px 0 0">' + escapeHtml(x.stats) + '</div></div>';
+      if(done){
+        var a = ((ver.v.answers)||{})[x.id];
+        return '<div class="verify-item vr">' + head + '<div class="vr-result">' + floorCheckCell(e, x.id) + '</div></div>';
+      }
+      var a2 = vv.ans[x.id] || {};
+      var nm = 'need-' + i;
+      return '<div class="verify-item vr">' + head +
+        '<div class="vr-choices" role="radiogroup" aria-label="Restock needed for ' + escapeHtml(x.label) + '">' +
+          '<label class="vr-opt"><input type="radio" name="'+nm+'" data-action="verify-need" data-id="'+escapeHtml(x.id)+'" data-val="yes"'+(a2.need===true?' checked':'')+'> Restock needed</label>' +
+          '<label class="vr-opt"><input type="radio" name="'+nm+'" data-action="verify-need" data-id="'+escapeHtml(x.id)+'" data-val="no"'+(a2.need===false?' checked':'')+'> No restock needed</label>' +
+        '</div>' +
+        '<input type="text" class="vr-note" data-action="set-verify-note" data-id="'+escapeHtml(x.id)+'" value="'+escapeHtml(a2.note||"")+'" placeholder="Note: completely out, 2 left, found a whole case…" aria-label="Note for ' + escapeHtml(x.label) + '">' +
+        '</div>';
     }).join("") + '</div>';
     if(!done){
       html += '<div class="verify-form">' +
-        '<div class="verify-count">' + ticked + ' of ' + items.length + ' checked ' +
-          '<button type="button" class="btn btn-ghost btn-sm" data-action="verify-all">Tick all</button></div>' +
+        '<div class="verify-count">' + prog.done + ' of ' + prog.total + ' checked ' +
+          (hasNotes ? '<button type="button" class="btn btn-ghost btn-sm" data-action="verify-all">Tick all notes</button>' : '') + '</div>' +
         '<div class="field grow"><label for="verify-name" class="helper" style="margin:0 0 4px;display:block">Your name</label>' +
         '<input type="text" id="verify-name" data-action="set-verify-name" value="'+escapeHtml(vv.name||"")+'" placeholder="Floor lead name" autocomplete="name"></div>' +
         '<button type="button" class="btn btn-primary" data-action="verify-submit" style="margin-top:12px;width:100%">'+ICONS.check+' Mark verified</button>' +
@@ -1196,6 +1365,7 @@ function appMain(){
     }
     return html + leave + '</div>';
   }
+
   function sendFlagEmail(entry, prevEntry){
     /* each address gets every location (loc:null) or only its own location's counts */
     var KEYS = DRY_RUN ? [EMAIL_ALERTS[0].key] : EMAIL_ALERTS.filter(function(a){ return !a.loc || a.loc === entry.location; }).map(function(a){ return a.key; });
@@ -1421,6 +1591,13 @@ function appMain(){
       });
     });
 
+    app.querySelectorAll('[data-action="set-verify-note"]').forEach(function(inp){
+      inp.addEventListener("input", function(){
+        if(!ui.verify) return;
+        var nid = inp.getAttribute("data-id"), cur = ui.verify.ans[nid] || {need:null, note:""};
+        cur.note = inp.value; ui.verify.ans[nid] = cur;
+      });
+    });
     var verifyName = app.querySelector('[data-action="set-verify-name"]');
     if(verifyName) verifyName.addEventListener("input", function(){ if(ui.verify) ui.verify.name = verifyName.value; });
 
@@ -1515,23 +1692,38 @@ function appMain(){
       ui.photoView = null; render(); return;
     }
     if(action==="verify-tick"){ if(ui.verify){ ui.verify.ticks[el.getAttribute("data-id")] = !!el.checked; render(); } return; }
+    if(action==="verify-need"){
+      if(ui.verify){ var nid = el.getAttribute("data-id"); var cur = ui.verify.ans[nid] || {need:null, note:""}; cur.need = el.getAttribute("data-val")==="yes"; ui.verify.ans[nid] = cur; render(); }
+      return;
+    }
     if(action==="verify-all"){
       var ve = ui.verify && getEntry(ui.verify.date, ui.verify.loc);
-      if(ve){ buildVerifyItems(ve).forEach(function(t, i){ ui.verify.ticks[i] = true; }); render(); }
+      if(ve){ buildVerifyEntries(ve).forEach(function(x, i){ if(x.kind==="note") ui.verify.ticks[i] = true; }); render(); }
+      return;
+    }
+    if(action==="verify-resend"){
+      var re = ui.verify && getEntry(ui.verify.date, ui.verify.loc);
+      if(re){ showToast("Sending the email…"); sendVerifyEmail(re, true); }
       return;
     }
     if(action==="verify-submit"){
       var vv = ui.verify, vE = vv && getEntry(vv.date, vv.loc);
       if(!vE) return;
-      var vItems = buildVerifyItems(vE);
       var vName = (vv.name||"").trim();
       if(!vName){ showToast("Enter your name first."); return; }
-      var vLeft = vItems.filter(function(t, i){ return !vv.ticks[i]; }).length;
-      if(vLeft){ showToast(vLeft + " item" + (vLeft===1?"":"s") + " not ticked yet. Tick each one after you check it."); return; }
-      setVerification(vv.date, vv.loc, vName);
+      var vEntries = buildVerifyEntries(vE);
+      var vLeft = vEntries.filter(function(x, i){
+        return x.kind==="note" ? !vv.ticks[i] : !(vv.ans[x.id] && typeof vv.ans[x.id].need === "boolean");
+      }).length;
+      if(vLeft){ showToast(vLeft + " item" + (vLeft===1?"":"s") + " still need an answer. Tick each note and choose Restock needed or No restock needed for each item."); return; }
+      var vAnswers = {};
+      vEntries.forEach(function(x){ if(x.kind==="restock") vAnswers[x.id] = {need: vv.ans[x.id].need === true, note: (vv.ans[x.id].note||"").trim()}; });
+      setVerification(vv.date, vv.loc, vName, vAnswers);
       return;
     }
     if(action==="leave-verify"){ leaveVerify(); return; }
+    if(action==="download-confirmed"){ downloadConfirmed(el.getAttribute("data-date")); return; }
+    if(action==="copy-confirmed"){ copyConfirmed(el.getAttribute("data-date")); return; }
     if(action==="tab"){ ui.tab = el.getAttribute("data-tab"); render(); }
     else if(action==="pick-location"){ selectLocation(el.getAttribute("data-loc")); }
     else if(action==="set-catalog-tab"){ ui.count.catalogTab = el.getAttribute("data-tab"); render(); }
@@ -1576,7 +1768,7 @@ function appMain(){
   /* ---------- boot ---------- */
   function injectStyle(){
     var style = document.createElement("style");
-    style.textContent = CSS_TEXT + "\n.verify-card{max-width:640px;margin:22px auto}\n.verify-list{display:flex;flex-direction:column;margin:14px 0 4px}\n.verify-item{align-items:flex-start;padding:11px 2px;border-bottom:1px solid var(--line);margin:0;line-height:1.4}\n.verify-item input[type=checkbox]{width:24px;height:24px;margin-top:0}\n.verify-tick{width:22px;height:22px;flex:none;color:var(--good)}\n.verify-tick svg{width:22px;height:22px}\n.verify-form{margin-top:16px}\n.verify-card .btn svg,.verify-card .banner svg{width:18px;height:18px;flex:none}\n.verify-count{display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:0.9rem;margin-bottom:10px;color:var(--ink-muted)}\n";
+    style.textContent = CSS_TEXT + "\n.verify-card{max-width:640px;margin:22px auto}\n.verify-list{display:flex;flex-direction:column;margin:14px 0 4px}\n.verify-item{align-items:flex-start;padding:11px 2px;border-bottom:1px solid var(--line);margin:0;line-height:1.4}\n.verify-item input[type=checkbox]{width:24px;height:24px;margin-top:0}\n.verify-tick{width:22px;height:22px;flex:none;color:var(--good)}\n.verify-tick svg{width:22px;height:22px}\n.verify-form{margin-top:16px}\n.verify-item.vr{display:block;cursor:default}\n.vr-name{font-size:0.92rem;line-height:1.4;margin-bottom:8px}\n.vr-choices{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:8px}\n.vr-opt{display:inline-flex;align-items:center;gap:8px;padding:9px 14px;border:1px solid var(--line-strong);border-radius:999px;font-weight:700;font-size:0.88rem;cursor:pointer;background:var(--surface)}\n.vr-opt input{width:20px;height:20px;accent-color:var(--accent);margin:0}\n.vr-note{width:100%}\n.vr-result{margin-top:2px}\n.verify-card .btn svg,.verify-card .banner svg{width:18px;height:18px;flex:none}\n.verify-count{display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:0.9rem;margin-bottom:10px;color:var(--ink-muted)}\n";
     document.head.appendChild(style);
   }
 
@@ -1615,7 +1807,7 @@ function appMain(){
     try{ vq = new URLSearchParams(location.search); }catch(err){}
     var savedName = "";
     try{ savedName = localStorage.getItem("eod-verify-name") || ""; }catch(err){}
-    if(vq) ui.verify = {loc: vq.get("loc")||"", date: vq.get("date")||"", ticks:{}, name:savedName};
+    if(vq) ui.verify = {loc: vq.get("loc")||"", date: vq.get("date")||"", ticks:{}, ans:{}, name:savedName};
   }
   injectStyle();
   render();
