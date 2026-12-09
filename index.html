@@ -30,6 +30,7 @@
   var DB = firebase.firestore();
   var CONFIG_REF = DB.collection("eod-system").doc("config");
   var ENTRIES_COL = DB.collection("eod-system-entries");
+  var ORDERS_REF = DB.collection("eod-system").doc("orders");
   function entryDocId(location, date){
     return (String(location) + "__" + String(date)).replace(/[\/\.#$\[\]]/g, "_");
   }
@@ -259,9 +260,12 @@ function appMain(){
     manageDraft: null,
     photoView: null,
     verify: null,
+    orderSel: {},
+    orderForm: null,
     saving: false
   };
   var entriesLoaded = false;
+  if(!STATE.orders) STATE.orders = {lines:{}};
 
   var ICONS = {
     count: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"></path><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path></svg>',
@@ -335,6 +339,7 @@ function appMain(){
     var tabs = [
       {id:"count", label:"Tonight’s Count", icon:ICONS.count},
       {id:"dashboard", label:"Reorder Dashboard", icon:ICONS.dashboard},
+      {id:"orders", label:"Orders", icon:ICONS.box},
       {id:"history", label:"History", icon:ICONS.history},
       {id:"manage", label:"Manage", icon:ICONS.manage},
       {id:"guide", label:"Guide", icon:ICONS.guide}
@@ -348,6 +353,7 @@ function appMain(){
     if(ui.verify) return renderVerify();
     if(ui.tab==="count") return renderCount();
     if(ui.tab==="dashboard") return renderDashboard();
+    if(ui.tab==="orders") return renderOrders();
     if(ui.tab==="history") return renderHistory();
     if(ui.tab==="manage") return renderManage();
     if(ui.tab==="guide") return renderGuide();
@@ -896,6 +902,195 @@ function appMain(){
     out += '</div>';
 
     return out;
+  }
+
+  /* ---------- TAB: Orders (one combined list for every location, filled from verified floor checks) ---------- */
+  var ORDER_STATUSES = [
+    {id:"needs", label:"Needs ordering"},
+    {id:"ordered", label:"Ordered"},
+    {id:"shipped", label:"Shipped"},
+    {id:"received", label:"Received"}
+  ];
+  function orderStatusLabel(id){
+    var f = ORDER_STATUSES.filter(function(x){ return x.id===id; })[0];
+    return f ? f.label : id;
+  }
+  function orderDocs(){ return (STATE.orders && STATE.orders.lines) || {}; }
+  /* An item is on the list while it has a floor-check answer newer than the last time it was marked Received.
+     Marking it Received closes that round; the next verified floor check that flags it opens a new one. */
+  function orderLines(){
+    var byItem = {};
+    STATE.entries.forEach(function(e){
+      var fc = floorCheckSummary(e);
+      if(!fc) return;
+      fc.rows.forEach(function(r){
+        (byItem[r.id] = byItem[r.id] || []).push({loc:e.location, date:e.date, have:r.have, out:r.out, by:fc.ver.v.by, at:fc.ver.v.at});
+      });
+    });
+    var docs = orderDocs();
+    var ids = {};
+    Object.keys(byItem).forEach(function(k){ ids[k] = true; });
+    Object.keys(docs).forEach(function(k){ ids[k] = true; });
+    var monthAgo = new Date(Date.now() - 30*24*3600*1000).toISOString();
+    var lines = [];
+    Object.keys(ids).forEach(function(id){
+      var doc = docs[id] || null;
+      var cutoff = (doc && doc.closedAt) || "";
+      var rows = (byItem[id] || []).filter(function(r){ return !cutoff || r.at > cutoff; });
+      var status = null;
+      if(rows.length) status = (doc && doc.status && doc.status !== "received") ? doc.status : "needs";
+      else if(doc && doc.status === "received" && doc.closedAt && doc.closedAt >= monthAgo) status = "received";
+      if(!status) return;
+      var latest = {};
+      rows.forEach(function(r){ if(!latest[r.loc] || r.at > latest[r.loc].at) latest[r.loc] = r; });
+      var anyOut = Object.keys(latest).some(function(l){ return latest[l].out; });
+      lines.push({id:id, label:catalogItemLabel(id), status:status, doc:(status==="needs" ? null : doc), byLoc:latest, anyOut:anyOut});
+    });
+    lines.sort(function(a, b){
+      if(a.anyOut !== b.anyOut) return a.anyOut ? -1 : 1;
+      return a.label.localeCompare(b.label);
+    });
+    return lines;
+  }
+  function selectedOrderIds(){ return Object.keys(ui.orderSel).filter(function(k){ return ui.orderSel[k]; }); }
+  function prefillOrderForm(){
+    var ids = selectedOrderIds();
+    var lines = orderLines().filter(function(l){ return ids.indexOf(l.id) !== -1; });
+    var saved = ""; try{ saved = localStorage.getItem("eod-verify-name") || ""; }catch(err){}
+    var f = {status:"ordered", supplier:"", orderNo:"", tracking:"", expected:"", note:"", name:saved};
+    if(lines.length === 1){
+      var l = lines[0], d = l.doc || {};
+      f.status = l.status==="needs" ? "ordered" : (l.status==="ordered" ? "shipped" : "received");
+      if(l.status !== "needs"){ f.supplier = d.supplier||""; f.orderNo = d.orderNo||""; f.tracking = d.tracking||""; f.expected = d.expected||""; f.note = d.note||""; }
+    }
+    ui.orderForm = f;
+  }
+  function orderLocCells(l){
+    var locs = Object.keys(l.byLoc);
+    if(!locs.length) return '<span class="helper" style="margin:0">—</span>';
+    return locs.sort().map(function(loc){
+      var r = l.byLoc[loc];
+      return '<div class="loc-line">' + escapeHtml(loc) + ': <span class="pill '+(r.out?'pill-reorder':'pill-neutral')+'">'+escapeHtml(r.have)+'</span> <span class="helper" style="margin:0">'+escapeHtml(formatDateLong(r.date))+'</span></div>';
+    }).join("");
+  }
+  function orderDetailHtml(l){
+    var d = l.doc;
+    if(!d) return '<span class="helper" style="margin:0">—</span>';
+    var bits = [];
+    if(d.supplier) bits.push('<div>Supplier: <strong>'+escapeHtml(d.supplier)+'</strong></div>');
+    if(d.orderNo) bits.push('<div>Order #: '+escapeHtml(d.orderNo)+'</div>');
+    if(d.tracking) bits.push('<div>Tracking: '+escapeHtml(d.tracking)+' <a href="https://www.google.com/search?q='+encodeURIComponent(d.tracking)+'" target="_blank" rel="noopener">Look up</a></div>');
+    if(d.expected) bits.push('<div>Expected: '+escapeHtml(formatDateLong(d.expected))+'</div>');
+    if(d.note) bits.push('<div class="helper" style="margin:2px 0 0">'+escapeHtml(d.note)+'</div>');
+    return bits.length ? '<div class="order-detail">'+bits.join("")+'</div>' : '<span class="helper" style="margin:0">—</span>';
+  }
+  function orderUpdatedHtml(l){
+    var d = l.doc;
+    if(!d || !d.updatedAt) return '<span class="helper" style="margin:0">—</span>';
+    return '<div class="order-detail">'+escapeHtml(d.updatedBy||"")+'<div class="helper" style="margin:0">'+escapeHtml(formatCompletedAt(d.updatedAt))+'</div></div>';
+  }
+  function orderPanelHtml(lines){
+    var ids = selectedOrderIds();
+    if(!ids.length) return '';
+    var f = ui.orderForm || {};
+    var names = lines.filter(function(l){ return ids.indexOf(l.id) !== -1; }).map(function(l){ return l.label; });
+    var shown = names.slice(0, 6).join(", ") + (names.length > 6 ? " and " + (names.length-6) + " more" : "");
+    function field(id, label, type, ph){
+      return '<div class="field"><label for="of-'+id+'">'+label+'</label><input type="'+type+'" id="of-'+id+'" data-action="set-order-field" data-id="'+id+'" value="'+escapeHtml(f[id]||"")+'" placeholder="'+escapeHtml(ph||"")+'" autocomplete="off"></div>';
+    }
+    return '<div class="card order-panel" id="order-panel"><div class="card-head"><h2>Update '+ids.length+' item'+(ids.length===1?'':'s')+'</h2></div>' +
+      '<p class="helper" style="margin-top:-6px">'+escapeHtml(shown)+'</p>' +
+      '<div class="order-grid">' +
+        '<div class="field"><label for="of-status">Status</label><select id="of-status" data-action="set-order-field" data-id="status">' +
+          ORDER_STATUSES.map(function(st){ return '<option value="'+st.id+'"'+(f.status===st.id?' selected':'')+'>'+st.label+'</option>'; }).join("") +
+        '</select></div>' +
+        field("supplier","Supplier","text","e.g. Sally Beauty, UNITE rep") +
+        field("orderNo","Order number","text","") +
+        field("tracking","Tracking number","text","") +
+        field("expected","Expected date","date","") +
+        field("note","Note","text","e.g. backordered, partial shipment") +
+        field("name","Your name","text","Who is updating") +
+      '</div>' +
+      (ids.length>1 ? '<p class="helper">Several items selected: only the fields you fill in are changed, the rest stay as they are.</p>' : '') +
+      '<div class="row" style="margin-top:12px;gap:10px;flex-wrap:wrap"><button type="button" class="btn btn-primary" data-action="order-apply">'+ICONS.check+' Save update</button>' +
+      '<button type="button" class="btn" data-action="order-clear">Cancel</button></div></div>';
+  }
+  function ordersCsv(lines, sep){
+    var locs = allLocations();
+    var head = ["Item"].concat(locs.map(function(l){ return "On the shelf — " + l; }), ["Status","Supplier","Order number","Tracking number","Expected","Note","Updated by","Updated at"]);
+    var rows = lines.map(function(l){
+      var d = l.doc || {};
+      return [l.label].concat(locs.map(function(loc){ return l.byLoc[loc] ? l.byLoc[loc].have : ""; }),
+        [orderStatusLabel(l.status), d.supplier||"", d.orderNo||"", d.tracking||"", d.expected||"", d.note||"", d.updatedBy||"", d.updatedAt ? formatCompletedAt(d.updatedAt) : ""]);
+    });
+    return [head].concat(rows).map(function(row){ return row.map(function(cell){ return sep===","? csvCell(cell) : String(cell).replace(/[\t\n]/g," "); }).join(sep); }).join("\n");
+  }
+  function renderOrders(){
+    var lines = orderLines();
+    var out = '<div class="section-head"><h1>Orders</h1><p>One combined list for every location. Items land here when a floor lead verifies a count. Update the status as you order and receive them.</p></div>';
+    if(!lines.length){
+      return out + '<div class="card empty-state">'+ICONS.box+'<h3>Nothing to order yet</h3><p>When a floor lead verifies a flagged count, its items appear here automatically.</p></div>';
+    }
+    var counts = {};
+    ORDER_STATUSES.forEach(function(st){ counts[st.id] = 0; });
+    lines.forEach(function(l){ counts[l.status]++; });
+    out += '<div class="order-sum">' + ORDER_STATUSES.map(function(st){
+      var cls = st.id==="needs" ? "pill-reorder" : (st.id==="received" ? "pill-ok" : "pill-warn");
+      return '<span class="pill '+cls+'">'+counts[st.id]+' '+(st.id==="received" ? "received (30 days)" : st.label.toLowerCase())+'</span>';
+    }).join("") + '</div>';
+    out += orderPanelHtml(lines);
+    out += '<div class="row" style="gap:10px;flex-wrap:wrap;margin-bottom:14px">' +
+      '<button type="button" class="btn btn-sm" data-action="download-orders">Download CSV (opens in Google Sheets or Excel)</button>' +
+      '<button type="button" class="btn btn-sm" data-action="copy-orders">Copy for Google Sheets</button></div>';
+    ORDER_STATUSES.forEach(function(st){
+      var sec = lines.filter(function(l){ return l.status === st.id; });
+      if(!sec.length) return;
+      out += '<div class="card"><div class="card-head"><h2>'+(st.id==="received" ? "Received (last 30 days)" : st.label)+' · '+sec.length+'</h2>' +
+        (st.id!=="received" ? '<button type="button" class="btn btn-sm" data-action="order-select-section" data-status="'+st.id+'">Select all</button>' : '') + '</div>' +
+        '<div class="table-wrap"><table><thead><tr><th></th><th>Item</th><th>On the shelf</th><th>Order details</th><th>Last update</th><th></th></tr></thead><tbody>' +
+        sec.map(function(l){
+          var sel = !!ui.orderSel[l.id];
+          return '<tr'+(sel?' class="row-selected"':'')+'><td><input type="checkbox" data-action="order-select" data-id="'+escapeHtml(l.id)+'"'+(sel?' checked':'')+' aria-label="Select '+escapeHtml(l.label)+'"></td>' +
+            '<td><strong>'+escapeHtml(l.label)+'</strong></td><td>'+orderLocCells(l)+'</td><td>'+orderDetailHtml(l)+'</td><td>'+orderUpdatedHtml(l)+'</td>' +
+            '<td><button type="button" class="btn btn-sm" data-action="order-update" data-id="'+escapeHtml(l.id)+'">Update</button></td></tr>';
+        }).join("") + '</tbody></table></div></div>';
+    });
+    return out;
+  }
+  function applyOrderUpdate(){
+    var ids = selectedOrderIds(), f = ui.orderForm;
+    if(!ids.length || !f) return;
+    var name = (f.name||"").trim();
+    if(!name){ showToast("Enter your name first."); return; }
+    try{ localStorage.setItem("eod-verify-name", name); }catch(err){}
+    var multi = ids.length > 1, now = new Date().toISOString();
+    var lines = orderLines(), patch = {};
+    ids.forEach(function(id){
+      var l = lines.filter(function(x){ return x.id === id; })[0];
+      var oldDoc = orderDocs()[id] || {};
+      var base = (l && l.status === "needs") ? {} : oldDoc;
+      function pick(key){ var v = (f[key]||"").trim(); return multi ? (v || base[key] || "") : v; }
+      var d = {status:f.status, supplier:pick("supplier"), orderNo:pick("orderNo"), tracking:pick("tracking"), expected:pick("expected"), note:pick("note"),
+        updatedAt:now, updatedBy:name, closedAt: f.status==="received" ? now : (oldDoc.closedAt || "")};
+      d.history = (oldDoc.history || []).concat([{status:f.status, at:now, by:name}]);
+      patch[id] = d;
+      STATE.orders.lines[id] = d;
+    });
+    ui.orderSel = {}; ui.orderForm = null;
+    render();
+    if(DRY_RUN){ showToast("Dry run: nothing was saved."); return; }
+    ORDERS_REF.set({lines:patch}, {merge:true}).then(function(){
+      showToast("Updated " + ids.length + " item" + (ids.length===1?"":"s") + ".");
+    }).catch(function(err){
+      showToast("That didn’t actually save — " + (err && err.message ? err.message : "check your connection") + ".");
+    });
+  }
+  function saveCsvFile(name, csv){
+    var blob = new Blob(["﻿" + csv], {type:"text/csv;charset=utf-8"});
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); a.remove(); }, 500);
   }
 
   /* ---------- TAB: History ---------- */
@@ -1596,6 +1791,10 @@ function appMain(){
         ui.verify.ans[inp.getAttribute("data-id")] = {have: inp.value};
       });
     });
+    app.querySelectorAll('[data-action="set-order-field"]').forEach(function(inp){
+      function save(){ if(ui.orderForm) ui.orderForm[inp.getAttribute("data-id")] = inp.value; }
+      inp.addEventListener("input", save); inp.addEventListener("change", save);
+    });
     var verifyName = app.querySelector('[data-action="set-verify-name"]');
     if(verifyName) verifyName.addEventListener("input", function(){ if(ui.verify) ui.verify.name = verifyName.value; });
 
@@ -1720,6 +1919,34 @@ function appMain(){
       return;
     }
     if(action==="leave-verify"){ leaveVerify(); return; }
+    if(action==="order-select"){
+      var wasEmpty = !selectedOrderIds().length;
+      ui.orderSel[el.getAttribute("data-id")] = !!el.checked;
+      if(wasEmpty && selectedOrderIds().length) prefillOrderForm();
+      if(!selectedOrderIds().length) ui.orderForm = null;
+      render(); return;
+    }
+    if(action==="order-update"){
+      ui.orderSel = {}; ui.orderSel[el.getAttribute("data-id")] = true; prefillOrderForm(); render();
+      var pnl = document.getElementById("order-panel"); if(pnl && pnl.scrollIntoView) pnl.scrollIntoView({block:"start", behavior:"smooth"});
+      return;
+    }
+    if(action==="order-select-section"){
+      var st = el.getAttribute("data-status"), wasEmpty2 = !selectedOrderIds().length;
+      orderLines().forEach(function(l){ if(l.status === st) ui.orderSel[l.id] = true; });
+      if(wasEmpty2) prefillOrderForm();
+      render(); return;
+    }
+    if(action==="order-clear"){ ui.orderSel = {}; ui.orderForm = null; render(); return; }
+    if(action==="order-apply"){ applyOrderUpdate(); return; }
+    if(action==="download-orders"){ saveCsvFile("orders-" + todayStr() + ".csv", ordersCsv(orderLines(), ",")); return; }
+    if(action==="copy-orders"){
+      var otext = ordersCsv(orderLines(), "\t");
+      if(navigator.clipboard && navigator.clipboard.writeText){
+        navigator.clipboard.writeText(otext).then(function(){ showToast("Copied. Paste it into a Google Sheet."); }, function(){ showToast("Couldn’t copy automatically. Use Download CSV instead."); });
+      } else showToast("Couldn’t copy automatically. Use Download CSV instead.");
+      return;
+    }
     if(action==="download-confirmed"){ downloadConfirmed(el.getAttribute("data-date")); return; }
     if(action==="copy-confirmed"){ copyConfirmed(el.getAttribute("data-date")); return; }
     if(action==="tab"){ ui.tab = el.getAttribute("data-tab"); render(); }
@@ -1766,7 +1993,7 @@ function appMain(){
   /* ---------- boot ---------- */
   function injectStyle(){
     var style = document.createElement("style");
-    style.textContent = CSS_TEXT + "\n.verify-card{max-width:640px;margin:22px auto}\n.verify-list{display:flex;flex-direction:column;margin:14px 0 4px}\n.verify-item{align-items:flex-start;padding:11px 2px;border-bottom:1px solid var(--line);margin:0;line-height:1.4}\n.verify-item input[type=checkbox]{width:24px;height:24px;margin-top:0}\n.verify-tick{width:22px;height:22px;flex:none;color:var(--good)}\n.verify-tick svg{width:22px;height:22px}\n.verify-form{margin-top:16px}\n.verify-item.vr{display:block;cursor:default}\n.vr-name{font-size:0.92rem;line-height:1.4;margin-bottom:8px}\n.vr-choices{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:8px}\n.vr-opt{display:inline-flex;align-items:center;gap:8px;padding:9px 14px;border:1px solid var(--line-strong);border-radius:999px;font-weight:700;font-size:0.88rem;cursor:pointer;background:var(--surface)}\n.vr-opt input{width:20px;height:20px;accent-color:var(--accent);margin:0}\n.vr-have{display:flex;gap:8px;align-items:center}\n.vr-note{flex:1;min-width:0;width:100%}\n.vr-result{margin-top:2px}\n.verify-card .btn svg,.verify-card .banner svg{width:18px;height:18px;flex:none}\n.verify-count{display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:0.9rem;margin-bottom:10px;color:var(--ink-muted)}\n";
+    style.textContent = CSS_TEXT + "\n.verify-card{max-width:640px;margin:22px auto}\n.verify-list{display:flex;flex-direction:column;margin:14px 0 4px}\n.verify-item{align-items:flex-start;padding:11px 2px;border-bottom:1px solid var(--line);margin:0;line-height:1.4}\n.verify-item input[type=checkbox]{width:24px;height:24px;margin-top:0}\n.verify-tick{width:22px;height:22px;flex:none;color:var(--good)}\n.verify-tick svg{width:22px;height:22px}\n.verify-form{margin-top:16px}\n.order-sum{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}\n.order-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}\n.order-panel{border-color:var(--accent)}\n.order-detail{font-size:0.85rem;line-height:1.5}\n.loc-line{margin-bottom:4px;font-size:0.9rem}\ntr.row-selected td{background:var(--accent-soft)}\ntd input[type=checkbox]{width:18px;height:18px;accent-color:var(--accent)}\n.verify-item.vr{display:block;cursor:default}\n.vr-name{font-size:0.92rem;line-height:1.4;margin-bottom:8px}\n.vr-choices{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:8px}\n.vr-opt{display:inline-flex;align-items:center;gap:8px;padding:9px 14px;border:1px solid var(--line-strong);border-radius:999px;font-weight:700;font-size:0.88rem;cursor:pointer;background:var(--surface)}\n.vr-opt input{width:20px;height:20px;accent-color:var(--accent);margin:0}\n.vr-have{display:flex;gap:8px;align-items:center}\n.vr-note{flex:1;min-width:0;width:100%}\n.vr-result{margin-top:2px}\n.verify-card .btn svg,.verify-card .banner svg{width:18px;height:18px;flex:none}\n.verify-count{display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:0.9rem;margin-bottom:10px;color:var(--ink-muted)}\n";
     document.head.appendChild(style);
   }
 
@@ -1788,6 +2015,12 @@ function appMain(){
     }, function(err){
       showToast("Couldn’t connect to the shared database — check your Firebase setup.");
     });
+
+    ORDERS_REF.onSnapshot(function(snap){
+      var d = snap.exists ? snap.data() : null;
+      STATE.orders = {lines:(d && d.lines) || {}};
+      render();
+    }, function(err){});
 
     ENTRIES_COL.onSnapshot(function(qs){
       var entries = [];
