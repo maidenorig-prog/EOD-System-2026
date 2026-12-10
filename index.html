@@ -944,7 +944,10 @@ function appMain(){
       var latest = {};
       rows.forEach(function(r){ if(!latest[r.loc] || r.at > latest[r.loc].at) latest[r.loc] = r; });
       var anyOut = Object.keys(latest).some(function(l){ return latest[l].out; });
-      lines.push({id:id, label:catalogItemLabel(id), status:status, doc:(status==="needs" ? null : doc), byLoc:latest, anyOut:anyOut});
+      var lastRow = null;
+      Object.keys(latest).forEach(function(l){ if(!lastRow || latest[l].at > lastRow.at) lastRow = latest[l]; });
+      lines.push({id:id, label:catalogItemLabel(id), status:status, doc:(status==="needs" ? null : doc), byLoc:latest, anyOut:anyOut,
+        verifiedBy:(lastRow ? lastRow.by : ""), verifiedAt:(lastRow ? lastRow.at : "")});
     });
     lines.sort(function(a, b){
       if(a.anyOut !== b.anyOut) return a.anyOut ? -1 : 1;
@@ -1015,21 +1018,38 @@ function appMain(){
       '<div class="row" style="margin-top:12px;gap:10px;flex-wrap:wrap"><button type="button" class="btn btn-primary" data-action="order-apply">'+ICONS.check+' Save update</button>' +
       '<button type="button" class="btn" data-action="order-clear">Cancel</button></div></div>';
   }
-  function ordersCsv(lines, sep){
+  function ordersTableRows(lines){
     var locs = allLocations();
-    var head = ["Item"].concat(locs.map(function(l){ return "On the shelf — " + l; }), ["Status","Supplier","Order number","Tracking number","Expected","Note","Updated by","Updated at"]);
+    var head = ["Item"].concat(locs.map(function(l){ return "On the shelf — " + l; }), ["Floor lead","Verified at","Status","Supplier","Order number","Tracking number","Expected","Note","Updated by","Updated at"]);
     var rows = lines.map(function(l){
       var d = l.doc || {};
       return [l.label].concat(locs.map(function(loc){ return l.byLoc[loc] ? l.byLoc[loc].have : ""; }),
-        [orderStatusLabel(l.status), d.supplier||"", d.orderNo||"", d.tracking||"", d.expected||"", d.note||"", d.updatedBy||"", d.updatedAt ? formatCompletedAt(d.updatedAt) : ""]);
+        [l.verifiedBy||"", l.verifiedAt ? formatCompletedAt(l.verifiedAt) : "", orderStatusLabel(l.status), d.supplier||"", d.orderNo||"", d.tracking||"", d.expected||"", d.note||"", d.updatedBy||"", d.updatedAt ? formatCompletedAt(d.updatedAt) : ""]);
     });
-    return [head].concat(rows).map(function(row){ return row.map(function(cell){ return sep===","? csvCell(cell) : String(cell).replace(/[\t\n]/g," "); }).join(sep); }).join("\n");
+    return {head:head, rows:rows};
+  }
+  function ordersCsv(lines, sep){
+    var t = ordersTableRows(lines);
+    return [t.head].concat(t.rows).map(function(row){ return row.map(function(cell){ return sep===","? csvCell(cell) : String(cell).replace(/[\t\n]/g," "); }).join(sep); }).join("\n");
+  }
+  /* sends the whole current list to the Google Sheet script, which rewrites the sheet (a no-op until SHEET_WEBHOOK is set) */
+  function syncOrdersSheet(manual){
+    if(!SHEET_WEBHOOK){ if(manual) showToast("The Google Sheet is not connected yet."); return; }
+    if(DRY_RUN){ if(manual) showToast("Dry run: the sheet was not changed."); return; }
+    var t = ordersTableRows(orderLines());
+    try{
+      fetch(SHEET_WEBHOOK, {method:"POST", mode:"no-cors", keepalive:true, headers:{"Content-Type":"text/plain;charset=utf-8"},
+        body: JSON.stringify({header:t.head, rows:t.rows, sentAt:new Date().toISOString()})
+      }).then(function(){ if(manual) showToast("Sent to the Google Sheet. It updates in a few seconds."); },
+              function(){ if(manual) showToast("Couldn’t reach the Google Sheet. Try again."); });
+    }catch(err){ if(manual) showToast("Couldn’t reach the Google Sheet. Try again."); }
   }
   function renderOrders(){
     var lines = orderLines();
     var out = '<div class="section-head"><h1>Orders</h1><p>One combined list for every location. Items land here when a floor lead verifies a count. Update the status as you order and receive them.</p></div>';
     if(!lines.length){
-      return out + '<div class="card empty-state">'+ICONS.box+'<h3>Nothing to order yet</h3><p>When a floor lead verifies a flagged count, its items appear here automatically.</p></div>';
+      return out + (SHEET_URL ? '<div class="row" style="margin-bottom:14px"><a class="btn btn-primary btn-sm" href="'+SHEET_URL+'" target="_blank" rel="noopener">Open the Google Sheet</a></div>' : '') +
+        '<div class="card empty-state">'+ICONS.box+'<h3>Nothing to order yet</h3><p>When a floor lead verifies a flagged count, its items appear here automatically.</p></div>';
     }
     var counts = {};
     ORDER_STATUSES.forEach(function(st){ counts[st.id] = 0; });
@@ -1041,7 +1061,9 @@ function appMain(){
     out += orderPanelHtml(lines);
     out += '<div class="row" style="gap:10px;flex-wrap:wrap;margin-bottom:14px">' +
       '<button type="button" class="btn btn-sm" data-action="download-orders">Download CSV (opens in Google Sheets or Excel)</button>' +
-      '<button type="button" class="btn btn-sm" data-action="copy-orders">Copy for Google Sheets</button></div>';
+      '<button type="button" class="btn btn-sm" data-action="copy-orders">Copy for Google Sheets</button>' +
+      (SHEET_URL ? '<a class="btn btn-primary btn-sm" href="'+SHEET_URL+'" target="_blank" rel="noopener">Open the Google Sheet</a>' : '') +
+      (SHEET_WEBHOOK ? '<button type="button" class="btn btn-sm" data-action="sync-sheet">Send to Google Sheet now</button>' : '') + '</div>';
     ORDER_STATUSES.forEach(function(st){
       var sec = lines.filter(function(l){ return l.status === st.id; });
       if(!sec.length) return;
@@ -1078,6 +1100,7 @@ function appMain(){
     });
     ui.orderSel = {}; ui.orderForm = null;
     render();
+    setTimeout(function(){ syncOrdersSheet(false); }, 800);
     if(DRY_RUN){ showToast("Dry run: nothing was saved."); return; }
     ORDERS_REF.set({lines:patch}, {merge:true}).then(function(){
       showToast("Updated " + ids.length + " item" + (ids.length===1?"":"s") + ".");
@@ -1316,6 +1339,11 @@ function appMain(){
     {key:"0a4ceb17-8b3b-4e3e-bede-565f51329b71", loc:"Woodsons"}    /* blowoodsonsreserve@bloblowdrybar.com: Woodsons only */
   ];
   var EMAIL_ENDPOINT = "https://api.web3forms.com/submit";
+  /* Google Sheet that mirrors the Orders list. SHEET_WEBHOOK is the web-app address of the small Google script attached to
+     that sheet; leave it empty until the script is deployed. Whenever a floor check is verified or an order status changes,
+     the app sends the whole current list and the script rewrites the sheet. */
+  var SHEET_URL = "https://docs.google.com/spreadsheets/d/11rxeylire21BTg04YHJdDrdMj_I2QnvwCsbjEad_r9M/edit";
+  var SHEET_WEBHOOK = "";
   /* open the app with ?dryrun=1 to rehearse: the real save + email steps run, but nothing is written
      to the database and the email goes to the owner only (first address in the list above) */
   var DRY_RUN = /[?&]dryrun=1(&|$)/.test(location.search);
@@ -1477,6 +1505,7 @@ function appMain(){
     e.verification = v;
     try{ localStorage.setItem("eod-verify-name", by); }catch(err){}
     render();
+    setTimeout(function(){ syncOrdersSheet(false); }, 800);
     if(DRY_RUN){ showToast("Dry run: nothing was saved."); sendVerifyEmail(e, isUpdate); return; }
     ENTRIES_COL.doc(entryDocId(loc, date)).set({verification:v}, {merge:true}).then(function(){
       showToast("Verified. Thank you, " + by + ".");
@@ -1939,6 +1968,7 @@ function appMain(){
     }
     if(action==="order-clear"){ ui.orderSel = {}; ui.orderForm = null; render(); return; }
     if(action==="order-apply"){ applyOrderUpdate(); return; }
+    if(action==="sync-sheet"){ syncOrdersSheet(true); return; }
     if(action==="download-orders"){ saveCsvFile("orders-" + todayStr() + ".csv", ordersCsv(orderLines(), ",")); return; }
     if(action==="copy-orders"){
       var otext = ordersCsv(orderLines(), "\t");
