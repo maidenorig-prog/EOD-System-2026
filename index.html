@@ -1343,7 +1343,7 @@ function appMain(){
      that sheet; leave it empty until the script is deployed. Whenever a floor check is verified or an order status changes,
      the app sends the whole current list and the script rewrites the sheet. */
   var SHEET_URL = "https://docs.google.com/spreadsheets/d/11rxeylire21BTg04YHJdDrdMj_I2QnvwCsbjEad_r9M/edit";
-  var SHEET_WEBHOOK = "";
+  var SHEET_WEBHOOK = "https://script.google.com/macros/s/AKfycbyxS6Im65Qv3-M3l9hyYMqQZ1Lr-S3itVGaeMGhUCmN7t1uMM6WYZ-ZAaI6eEHZNAx9/exec";
   /* open the app with ?dryrun=1 to rehearse: the real save + email steps run, but nothing is written
      to the database and the email goes to the owner only (first address in the list above) */
   var DRY_RUN = /[?&]dryrun=1(&|$)/.test(location.search);
