@@ -1589,6 +1589,25 @@ function appMain(){
     return html + leave + '</div>';
   }
 
+  /* post a short alert to the team's Discord #main-ops via the Google script (the webhook link is kept there, not in this page) */
+  function postDiscord(text){
+    if(!SHEET_WEBHOOK || DRY_RUN) return;
+    try{
+      fetch(SHEET_WEBHOOK, {method:"POST", mode:"no-cors", keepalive:true, headers:{"Content-Type":"text/plain;charset=utf-8"},
+        body: JSON.stringify({discord:text})}).catch(function(){});
+    }catch(err){}
+  }
+  function discordFlagText(entry, updated, restockCount, noteCount){
+    var entries = buildVerifyEntries(entry);
+    var items = entries.filter(function(x){ return x.kind==="restock"; }).map(function(r){ return "• " + r.label; });
+    var more = items.length > 20 ? items.length - 20 : 0;
+    var out = "**EOD flag" + (updated ? " (updated)" : "") + " — " + entry.location + " — " + formatDateLong(entry.date) + "**\n" +
+      "Closed by " + (entry.closer||"unknown") + ". " + restockCount + " restock item" + (restockCount===1?"":"s") + (noteCount ? ", " + noteCount + " note" + (noteCount===1?"":"s") : "") + " flagged.\n";
+    if(items.length) out += items.slice(0,20).join("\n") + (more ? "\n…and " + more + " more" : "") + "\n";
+    out += "Floor lead verify link: " + verifyUrl(entry);
+    return out;
+  }
+
   function sendFlagEmail(entry, prevEntry){
     /* each address gets every location (loc:null) or only its own location's counts */
     var KEYS = DRY_RUN ? [EMAIL_ALERTS[0].key] : EMAIL_ALERTS.filter(function(a){ return !a.loc || a.loc === entry.location; }).map(function(a){ return a.key; });
@@ -1640,6 +1659,7 @@ function appMain(){
         var cur = getEntry(entry.date, entry.location);
         if(cur){ cur.alertSig = sig; cur.alertAt = nowIso; render(); }
         if(DRY_RUN){ showToast("Dry run: test email sent to the owner only. Nothing was saved."); return; }
+        postDiscord(discordFlagText(entry, updated, restockCount, noteCount));
         ENTRIES_COL.doc(entryDocId(entry.location, entry.date)).set({alertSig:sig, alertAt:nowIso}, {merge:true}).catch(function(){});
       } else {
         showToast("Saved — but the flag email didn’t go to " + failed + " recipient" + (failed>1?"s":"") + ". Tap Save again to retry.");
