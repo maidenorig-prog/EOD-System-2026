@@ -1783,6 +1783,19 @@ function appMain(){
     };
     saveEntry(entry, "Saved tonight’s restock list for " + loc + ".");
     try{ sendFlagEmail(entry, prevEntry); }catch(err){}
+    try{ discordSubmitted(entry, prevEntry); }catch(err){}
+  }
+
+  /* tell the team in Discord as soon as an EOD is in (flagged ones are announced by the flag alert, with the verify link) */
+  function discordSubmitted(entry, prevEntry){
+    if(prevEntry) return; /* first save of the night only; edits don't re-announce */
+    if(!buildFlagLines(entry).length){
+      postDiscord("**EOD submitted — " + entry.location + " — " + formatDateLong(entry.date) + "**\nClosed by " + (entry.closer||"unknown") + ". Nothing flagged.");
+    }
+    var locs = allLocations();
+    if(locs.length > 1 && locs.every(function(l){ return !!getEntry(entry.date, l); })){
+      setTimeout(function(){ postDiscord("**All EODs are in for " + formatDateLong(entry.date) + "** — " + locs.join(" and ") + "."); }, 1200);
+    }
   }
 
   function addCatalogItem(tab){
